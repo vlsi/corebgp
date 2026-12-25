@@ -11,9 +11,10 @@ import (
 
 // Server is a BGP server that manages peers.
 type Server struct {
-	mu    sync.Mutex
-	id    uint32
-	peers map[string]*peer
+	mu     sync.Mutex
+	id     uint32
+	peers  map[string]*peer
+	logger Logger
 
 	// control channels & run state
 	serving       bool
@@ -22,8 +23,31 @@ type Server struct {
 	closeOnce     sync.Once
 }
 
+// ServerOption configures optional Server behavior.
+type ServerOption interface {
+	apply(*Server)
+}
+
+type funcServerOption struct {
+	fn func(*Server)
+}
+
+func (f *funcServerOption) apply(s *Server) {
+	f.fn(s)
+}
+
+// WithLogger configures a per-server Logger so Server, peer, and FSM
+// diagnostics do not rely on the package-global SetLogger.
+func WithLogger(l Logger) ServerOption {
+	return &funcServerOption{
+		fn: func(s *Server) {
+			s.logger = l
+		},
+	}
+}
+
 // NewServer creates a new Server.
-func NewServer(routerID netip.Addr) (*Server, error) {
+func NewServer(routerID netip.Addr, opts ...ServerOption) (*Server, error) {
 	if !routerID.Is4() {
 		return nil, errors.New("invalid router ID")
 	}
@@ -35,7 +59,20 @@ func NewServer(routerID netip.Addr) (*Server, error) {
 		doneServingCh: make(chan struct{}),
 		closeCh:       make(chan struct{}),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.apply(s)
+		}
+	}
 	return s, nil
+}
+
+func (s *Server) logf(format string, v ...interface{}) {
+	if s.logger != nil {
+		s.logger(fmt.Sprintf(format, v...))
+		return
+	}
+	logf(format, v...)
 }
 
 var (
@@ -54,13 +91,16 @@ func (s *Server) handleInboundConn(conn net.Conn) {
 	defer s.mu.Unlock()
 	p, exists := s.peers[h]
 	if !exists {
+		s.logf("[%s] rejecting inbound connection from unknown peer", h)
 		conn.Close()
 		return
 	}
 	if p.options.localAddress.IsValid() {
-		h, _, err = net.SplitHostPort(conn.LocalAddr().String())
-		laddr, _ := netip.ParseAddr(h)
+		lh, _, err := net.SplitHostPort(conn.LocalAddr().String())
+		laddr, _ := netip.ParseAddr(lh)
 		if err != nil || p.options.localAddress != laddr {
+			s.logf("[%s] rejecting inbound connection: local address %s does not match configured %s",
+				h, laddr, p.options.localAddress)
 			conn.Close()
 			return
 		}
@@ -236,6 +276,7 @@ func (s *Server) AddPeer(config PeerConfig, plugin Plugin,
 		return ErrPeerAlreadyExists
 	}
 	p := newPeer(config, s.id, plugin, o)
+	p.logFn = s.logf
 	if s.serving {
 		p.start()
 	}

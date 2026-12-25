@@ -23,16 +23,18 @@ type peer struct {
 	id      uint32
 	plugin  Plugin
 	options peerOptions
+	logFn   func(string, ...interface{})
 
 	fsms         [2]*fsm
 	fsmState     [2]fsmState
 	transitionCh [2]chan stateTransition
 	errorCh      [2]chan error
 
-	lastProtoError    *time.Time
-	startupDelay      time.Duration
-	startupDelayTimer *time.Timer
-	inHoldDown        bool
+	lastProtoError       *time.Time
+	startupDelay         time.Duration
+	startupDelayTimer    *time.Timer
+	inHoldDown           bool
+	loggedHoldDownReject bool
 
 	inConnCh  chan net.Conn
 	closeOnce sync.Once
@@ -72,8 +74,16 @@ func other(i int) int {
 	return out
 }
 
+func (p *peer) logf(format string, v ...interface{}) {
+	if p.logFn != nil {
+		p.logFn(format, v...)
+		return
+	}
+	logf(format, v...)
+}
+
 func (p *peer) logTransition(i int, from, to fsmState) {
-	logf("[%s] FSM-%s transition %s => %s", p.config.RemoteAddress,
+	p.logf("[%s] FSM-%s transition %s => %s", p.config.RemoteAddress,
 		direction(i), from, to)
 }
 
@@ -190,7 +200,7 @@ func direction(i int) string {
 
 // handleError handles an error during fsm operation
 func (p *peer) handleError(i int, err error) {
-	logf("[%s] FSM-%s %s error: %v",
+	p.logf("[%s] FSM-%s %s error: %v",
 		p.config.RemoteAddress, direction(i), p.fsmState[i], err)
 	var nerr *notificationError
 	if errors.As(err, &nerr) {
@@ -199,6 +209,7 @@ func (p *peer) handleError(i int, err error) {
 			p.disableFSM(out)
 			p.updateStartupDelay()
 			p.inHoldDown = true
+			p.loggedHoldDownReject = false
 		}
 	}
 }
@@ -224,7 +235,7 @@ func (p *peer) updateStartupDelay() {
 
 	p.startupDelayTimer.Stop()
 	p.startupDelayTimer = time.NewTimer(p.startupDelay)
-	logf("[%s] damping peer for %s", p.config.RemoteAddress, p.startupDelay)
+	p.logf("[%s] damping peer for %s", p.config.RemoteAddress, p.startupDelay)
 }
 
 // main run loop
@@ -241,10 +252,11 @@ func (p *peer) run() {
 		case <-p.closeCh:
 			return
 		case <-p.startupDelayTimer.C:
-			logf("[%s] startup delay timer expired, enabling peer",
+			p.logf("[%s] startup delay timer expired, enabling peer",
 				p.config.RemoteAddress)
 			p.enableFSM(out, nil)
 			p.inHoldDown = false
+			p.loggedHoldDownReject = false
 		case err := <-p.errorCh[in]:
 			p.handleError(in, err)
 		case err := <-p.errorCh[out]:
@@ -255,6 +267,11 @@ func (p *peer) run() {
 			p.handleStateTransition(out, t)
 		case conn := <-p.inConnCh:
 			if p.inHoldDown {
+				if !p.loggedHoldDownReject {
+					p.loggedHoldDownReject = true
+					p.logf("[%s] rejecting inbound connection while peer is damped",
+						p.config.RemoteAddress)
+				}
 				conn.Close()
 				continue
 			}

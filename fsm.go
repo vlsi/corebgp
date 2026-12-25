@@ -36,6 +36,7 @@ type fsm struct {
 	writeMu          sync.Mutex
 	dialResultCh     chan *dialResult
 	cancelDialFn     context.CancelFunc
+	lastDialErr      string
 
 	// reader channels
 	readerMsgCh     chan message
@@ -452,6 +453,18 @@ func (f *fsm) sendOpenAndSetHoldTimer() fsmState {
 	return openSentState
 }
 
+func (f *fsm) logDialError(err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	if msg == f.lastDialErr {
+		return
+	}
+	f.lastDialErr = msg
+	f.peer.logf("[%s] FSM-out dial error: %v", f.peer.config.RemoteAddress, err)
+}
+
 // https://tools.ietf.org/html/rfc4271#page-54
 func (f *fsm) connect() fsmState {
 	for {
@@ -479,6 +492,7 @@ func (f *fsm) connect() fsmState {
 						- releases all BGP resources, and
 						- changes its state to Idle.
 				*/
+				f.logDialError(dr.err)
 				f.connectRetryTimer.Stop()
 				f.cancelDialFn()
 				return idleState
@@ -501,6 +515,7 @@ func (f *fsm) connect() fsmState {
 
 				A HoldTimer value of 4 minutes is suggested.
 			*/
+			f.lastDialErr = ""
 			f.setConn(dr.conn)
 			f.connectRetryTimer.Stop()
 			return f.sendOpenAndSetHoldTimer()
@@ -521,12 +536,18 @@ func (f *fsm) connect() fsmState {
 			f.cancelDialFn()
 			dr := <-f.dialResultCh
 			if dr.err != nil {
+				if errors.Is(dr.err, context.Canceled) {
+					f.logDialError(fmt.Errorf("dial timed out after %s", f.peer.options.connectRetryTime))
+				} else {
+					f.logDialError(dr.err)
+				}
 				f.connectRetryTimer = time.NewTimer(f.peer.options.connectRetryTime)
 				f.dialPeer()
 				continue
 			}
 			// if dr.err == nil we ended up with an established connection
 			// during the race between connectRetryTimer and the dialer
+			f.lastDialErr = ""
 			f.setConn(dr.conn)
 			return f.sendOpenAndSetHoldTimer()
 		}
