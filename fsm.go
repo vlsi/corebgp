@@ -20,9 +20,20 @@ type fsm struct {
 	remoteID uint32
 
 	// conn-related fields
-	conn         net.Conn
-	dialResultCh chan *dialResult
-	cancelDialFn context.CancelFunc
+	connMu           sync.Mutex
+	conn             net.Conn
+	stopped          bool
+	writeTeardown    bool
+	writeBroken      bool
+	writeErr         error
+	teardownDeadline time.Time
+	writerCloseCh    chan struct{}
+	writerCloseOnce  sync.Once
+	writeErrCh       chan struct{}
+	writeErrOnce     sync.Once
+	writeMu          sync.Mutex
+	dialResultCh     chan *dialResult
+	cancelDialFn     context.CancelFunc
 
 	// reader channels
 	readerMsgCh     chan message
@@ -137,7 +148,7 @@ func (f *fsm) run() {
 			t = newStateTransition(t.from, disabledState)
 		}
 
-		if t.to != toBefore && t.to == disabledState && f.conn != nil &&
+		if t.to != toBefore && t.to == disabledState && f.hasConn() &&
 			t.from > activeState {
 			// we were disabled while transitioning to a target state with an
 			// active connection
@@ -184,6 +195,11 @@ func (f *fsm) start() {
 }
 
 func (f *fsm) stop() {
+	f.connMu.Lock()
+	f.stopped = true
+	f.closeWriterLocked()
+	f.shortenWriteDeadlineLocked(time.Now().Add(shutdownWriteTimeout))
+	f.connMu.Unlock()
 	f.closeOnce.Do(func() {
 		close(f.closeCh)
 	})
@@ -276,24 +292,155 @@ const (
 	// a long hold time is set when transitioning to openSent.
 	// RFC4271 suggests 4 minutes.
 	longHoldTime = time.Minute * 4
+	// shutdownWriteTimeout bounds best-effort NOTIFICATION writes and in-flight
+	// write interruption during session teardown.
+	shutdownWriteTimeout = 500 * time.Millisecond
 )
+
+func (f *fsm) setConn(conn net.Conn) {
+	f.connMu.Lock()
+	f.conn = conn
+	f.writeTeardown = false
+	f.writeBroken = false
+	f.writeErr = nil
+	f.teardownDeadline = time.Time{}
+	f.writerCloseCh = nil
+	f.writerCloseOnce = sync.Once{}
+	f.writeErrCh = nil
+	f.writeErrOnce = sync.Once{}
+	if f.stopped && conn != nil {
+		f.shortenWriteDeadlineLocked(time.Now())
+	}
+	f.connMu.Unlock()
+}
+
+func (f *fsm) hasConn() bool {
+	f.connMu.Lock()
+	ok := f.conn != nil
+	f.connMu.Unlock()
+	return ok
+}
+
+func (f *fsm) sendWriteTimeout() time.Duration {
+	if f.peer.options.sendHoldTime > 0 {
+		return f.peer.options.sendHoldTime
+	}
+	timeout := DefaultSendHoldTime
+	if twoHold := 2 * f.holdTime; twoHold > timeout {
+		timeout = twoHold
+	}
+	return timeout
+}
+
+func (f *fsm) shortenWriteDeadlineLocked(deadline time.Time) {
+	if f.conn == nil {
+		return
+	}
+	if f.teardownDeadline.IsZero() || deadline.Before(f.teardownDeadline) {
+		f.teardownDeadline = deadline
+		_ = f.conn.SetWriteDeadline(deadline)
+	}
+}
+
+func (f *fsm) closeWriterLocked() {
+	if f.writerCloseCh != nil {
+		f.writerCloseOnce.Do(func() {
+			close(f.writerCloseCh)
+		})
+	}
+}
+
+func (f *fsm) markWriteBrokenLocked(err error) {
+	f.writeBroken = true
+	if f.writeErr == nil {
+		f.writeErr = err
+	}
+	f.closeWriterLocked()
+	if f.writeErrCh != nil {
+		f.writeErrOnce.Do(func() {
+			close(f.writeErrCh)
+		})
+	}
+}
+
+func (f *fsm) beginWriteTeardown(timeout time.Duration) {
+	f.connMu.Lock()
+	f.writeTeardown = true
+	f.closeWriterLocked()
+	f.shortenWriteDeadlineLocked(time.Now().Add(timeout))
+	f.connMu.Unlock()
+}
+
+func (f *fsm) abortWritesImmediate() {
+	f.connMu.Lock()
+	f.writeTeardown = true
+	f.closeWriterLocked()
+	f.shortenWriteDeadlineLocked(time.Now())
+	f.connMu.Unlock()
+}
+
+func (f *fsm) getWriteErr() error {
+	f.connMu.Lock()
+	err := f.writeErr
+	f.connMu.Unlock()
+	return err
+}
+
+// writeRawLocked is the single place that writes BGP wire bytes to f.conn.
+// Callers must hold f.writeMu.
+func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool) error {
+	f.connMu.Lock()
+	conn := f.conn
+	if conn == nil || f.writeBroken || (!allowTeardown && (f.stopped || f.writeTeardown)) {
+		err := f.writeErr
+		f.connMu.Unlock()
+		if err != nil {
+			return err
+		}
+		return io.ErrClosedPipe
+	}
+	deadline := time.Now().Add(timeout)
+	if !f.teardownDeadline.IsZero() && f.teardownDeadline.Before(deadline) {
+		deadline = f.teardownDeadline
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		f.markWriteBrokenLocked(err)
+		f.connMu.Unlock()
+		return err
+	}
+	f.connMu.Unlock()
+
+	_, err := conn.Write(b)
+	if err != nil {
+		f.connMu.Lock()
+		f.markWriteBrokenLocked(err)
+		f.connMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (f *fsm) writeMessage(b []byte) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return f.writeRawLocked(b, f.sendWriteTimeout(), false)
+}
 
 func (f *fsm) sendOpenAndSetHoldTimer() fsmState {
 	capabilities := f.peer.plugin.GetCapabilities(f.peer.config)
 	o, err := newOpenMessage(f.peer.config.LocalAS, f.peer.options.holdTime,
 		f.peer.id, capabilities)
 	if err != nil {
-		f.conn.Close()
+		f.cleanupConnAndReader()
 		return idleState
 	}
 	b, err := o.encode()
 	if err != nil {
-		f.conn.Close()
+		f.cleanupConnAndReader()
 		return idleState
 	}
-	_, err = f.conn.Write(b)
-	if err != nil {
-		f.conn.Close()
+	if err := f.writeMessage(b); err != nil {
+		f.cleanupConnAndReader()
 		return idleState
 	}
 	f.holdTimer = time.NewTimer(longHoldTime)
@@ -307,7 +454,10 @@ func (f *fsm) connect() fsmState {
 		select {
 		case <-f.closeCh:
 			f.cancelDialFn()
-			<-f.dialResultCh
+			dr := <-f.dialResultCh
+			if dr != nil && dr.conn != nil {
+				dr.conn.Close()
+			}
 			f.connectRetryTimer.Stop()
 			return disabledState
 		case dr := <-f.dialResultCh:
@@ -347,7 +497,7 @@ func (f *fsm) connect() fsmState {
 
 				A HoldTimer value of 4 minutes is suggested.
 			*/
-			f.conn = dr.conn
+			f.setConn(dr.conn)
 			f.connectRetryTimer.Stop()
 			return f.sendOpenAndSetHoldTimer()
 		case <-f.connectRetryTimer.C:
@@ -373,7 +523,7 @@ func (f *fsm) connect() fsmState {
 			}
 			// if dr.err == nil we ended up with an established connection
 			// during the race between connectRetryTimer and the dialer
-			f.conn = dr.conn
+			f.setConn(dr.conn)
 			return f.sendOpenAndSetHoldTimer()
 		}
 	}
@@ -384,7 +534,7 @@ func (f *fsm) active() fsmState {
 	// if conn is non-nil we were started up with a valid connection as part
 	// of handling an incoming connection. If conn is nil we are an "outgoing"
 	// connection FSM
-	if f.conn != nil {
+	if f.hasConn() {
 		return f.sendOpenAndSetHoldTimer()
 	}
 
@@ -414,20 +564,25 @@ const (
 )
 
 func (f *fsm) startReading() {
+	f.connMu.Lock()
+	conn := f.conn
+	f.connMu.Unlock()
 	f.closeReaderCh = make(chan struct{})
 	f.closeReaderOnce = sync.Once{}
 	f.readerDoneCh = make(chan struct{})
 	f.readerErrCh = make(chan error)
 	f.readerMsgCh = make(chan message)
-	go f.read()
+	go f.read(conn)
 }
 
 func (f *fsm) cleanupConnAndReader() {
-	defer func() {
-		f.conn = nil
-	}()
-	if f.conn != nil {
-		f.conn.Close()
+	f.connMu.Lock()
+	conn := f.conn
+	f.conn = nil
+	f.closeWriterLocked()
+	f.connMu.Unlock()
+	if conn != nil {
+		conn.Close()
 	}
 	if f.closeReaderCh == nil {
 		return
@@ -438,12 +593,12 @@ func (f *fsm) cleanupConnAndReader() {
 	<-f.readerDoneCh
 }
 
-func (f *fsm) read() {
+func (f *fsm) read(conn net.Conn) {
 	defer close(f.readerDoneCh)
 
 	for {
 		header := make([]byte, headerLength)
-		_, err := io.ReadFull(f.conn, header)
+		_, err := io.ReadFull(conn, header)
 		if err != nil {
 			select {
 			case <-f.closeReaderCh:
@@ -481,7 +636,7 @@ func (f *fsm) read() {
 
 		body := make([]byte, bodyLen)
 		if bodyLen > 0 {
-			_, err = io.ReadFull(f.conn, body)
+			_, err = io.ReadFull(conn, body)
 			if err != nil {
 				select {
 				case <-f.closeReaderCh:
@@ -512,10 +667,13 @@ func (f *fsm) read() {
 func (f *fsm) sendNotification(n *Notification) error {
 	b, err := n.encode()
 	if err != nil {
+		f.abortWritesImmediate()
 		return err
 	}
-	_, err = f.conn.Write(b)
-	return err
+	f.beginWriteTeardown(shutdownWriteTimeout)
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return f.writeRawLocked(b, shutdownWriteTimeout, true)
 }
 
 func (f *fsm) sendKeepAlive() error {
@@ -524,8 +682,39 @@ func (f *fsm) sendKeepAlive() error {
 	if err != nil {
 		return err
 	}
-	_, err = f.conn.Write(b)
-	return err
+	return f.writeMessage(b)
+}
+
+func (f *fsm) trySendKeepAliveAsync(resetKATimerCh chan<- struct{}, closeCh <-chan struct{}) {
+	if !f.writeMu.TryLock() {
+		// Another write (such as WriteUpdate) already owns the TCP stream, so
+		// skip a redundant KEEPALIVE and keep established() responsive.
+		select {
+		case <-closeCh:
+		case resetKATimerCh <- struct{}{}:
+		}
+		return
+	}
+	k := keepAliveMessage{}
+	b, err := k.encode()
+	if err != nil {
+		f.connMu.Lock()
+		f.markWriteBrokenLocked(err)
+		f.connMu.Unlock()
+		f.writeMu.Unlock()
+		return
+	}
+	timeout := f.sendWriteTimeout()
+	go func() {
+		defer f.writeMu.Unlock()
+		if err := f.writeRawLocked(b, timeout, false); err != nil {
+			return
+		}
+		select {
+		case <-closeCh:
+		case resetKATimerCh <- struct{}{}:
+		}
+	}()
 }
 
 func stopTimer(t *time.Timer) {
@@ -819,9 +1008,10 @@ func (f *fsm) openConfirm() (fsmState, error) {
 }
 
 type updateMessageWriter struct {
-	conn           net.Conn
+	f              *fsm
 	resetKATimerCh chan struct{}
 	closeCh        chan struct{}
+	timeout        time.Duration
 }
 
 func (u *updateMessageWriter) WriteUpdate(b []byte) error {
@@ -835,15 +1025,20 @@ func (u *updateMessageWriter) WriteUpdate(b []byte) error {
 	case <-u.closeCh:
 		return io.ErrClosedPipe
 	default:
-		_, err := u.conn.Write(prependHeader(b, updateMessageType))
-		if err == nil {
-			select {
-			case <-u.closeCh:
-			case u.resetKATimerCh <- struct{}{}:
-			}
-		}
-		return err
 	}
+
+	pkt := prependHeader(b, updateMessageType)
+	u.f.writeMu.Lock()
+	defer u.f.writeMu.Unlock()
+
+	err := u.f.writeRawLocked(pkt, u.timeout, false)
+	if err == nil {
+		select {
+		case <-u.closeCh:
+		case u.resetKATimerCh <- struct{}{}:
+		}
+	}
+	return err
 }
 
 // https://tools.ietf.org/html/rfc4271#page-71
@@ -877,13 +1072,29 @@ func (f *fsm) established() (fsmState, error) {
 	}()
 
 	established := func() (fsmState, error) {
+		writerCloseCh := make(chan struct{})
+		writeErrCh := make(chan struct{})
+		f.connMu.Lock()
+		f.writerCloseCh = writerCloseCh
+		f.writerCloseOnce = sync.Once{}
+		f.writeErrCh = writeErrCh
+		f.writeErrOnce = sync.Once{}
+		if f.writeBroken {
+			f.closeWriterLocked()
+			f.writeErrOnce.Do(func() { close(f.writeErrCh) })
+		}
+		f.connMu.Unlock()
+
 		writer := &updateMessageWriter{
-			conn:           f.conn,
+			f:              f,
 			resetKATimerCh: resetKATimerCh,
-			closeCh:        make(chan struct{}),
+			closeCh:        writerCloseCh,
+			timeout:        f.sendWriteTimeout(),
 		}
 		defer func() {
-			close(writer.closeCh)
+			f.abortWritesImmediate()
+			f.writeMu.Lock()
+			f.writeMu.Unlock()
 			close(closeKAManagerCh)
 			<-kaManagerDoneCh
 		}()
@@ -895,16 +1106,14 @@ func (f *fsm) established() (fsmState, error) {
 				n := newNotification(NOTIF_CODE_CEASE, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return disabledState, newNotificationError(n, true)
+			case <-writeErrCh:
+				return idleState, fmt.Errorf("error writing to peer: %w", f.getWriteErr())
 			case <-holdTimerC:
 				n := newNotification(NOTIF_CODE_HOLD_TIMER_EXPIRED, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return idleState, newNotificationError(n, true)
 			case <-keepAliveTimerC:
-				err := f.sendKeepAlive()
-				if err != nil {
-					return idleState, fmt.Errorf("error sending keepAlive: %w", err)
-				}
-				resetKATimerCh <- struct{}{}
+				f.trySendKeepAliveAsync(resetKATimerCh, writerCloseCh)
 			case err := <-f.readerErrCh:
 				f.handleNotificationInErr(err)
 				return idleState, fmt.Errorf("error from reader: %w", err)

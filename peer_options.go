@@ -9,6 +9,7 @@ import (
 
 type peerOptions struct {
 	holdTime         time.Duration
+	sendHoldTime     time.Duration
 	idleHoldTime     time.Duration
 	connectRetryTime time.Duration
 	port             int
@@ -20,6 +21,9 @@ type peerOptions struct {
 func (p peerOptions) validate() error {
 	if p.holdTime < time.Second*3 && p.holdTime != 0 {
 		return errors.New("hold time must be 0 or >= 3 seconds")
+	}
+	if p.sendHoldTime < 0 {
+		return errors.New("send hold time must be >= 0")
 	}
 	if p.port < 1 || p.port > 65535 {
 		return errors.New("port must be between 1 and 65535")
@@ -34,6 +38,10 @@ type PeerOption interface {
 const (
 	// DefaultHoldTimeSeconds is the default hold down time in seconds.
 	DefaultHoldTimeSeconds uint16 = 90
+	// DefaultSendHoldTime is the minimum RFC 9687 Send Hold Timer duration
+	// when no explicit send hold time is configured. The effective default is
+	// max(DefaultSendHoldTime, 2*negotiatedHoldTime).
+	DefaultSendHoldTime = 8 * time.Minute
 	// DefaultIdleHoldTime is the default idle state hold time for a peer.
 	DefaultIdleHoldTime = time.Second * 5
 	// DefaultConnectRetryTime is the default maximum time spent waiting for an
@@ -130,5 +138,14 @@ func WithLocalAddress(localAddress netip.Addr) PeerOption {
 func WithHoldTime(seconds uint16) PeerOption {
 	return newFuncPeerOption(func(o *peerOptions) {
 		o.holdTime = time.Duration(seconds) * time.Second
+	})
+}
+
+// WithSendHoldTime returns a PeerOption that sets the maximum time a single
+// outbound BGP message write may block before tearing down the session
+// (RFC 9687). A zero duration uses max(DefaultSendHoldTime, 2*holdTime).
+func WithSendHoldTime(t time.Duration) PeerOption {
+	return newFuncPeerOption(func(o *peerOptions) {
+		o.sendHoldTime = t
 	})
 }

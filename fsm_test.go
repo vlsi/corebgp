@@ -2,9 +2,15 @@ package corebgp
 
 import (
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -426,4 +432,829 @@ func readFull(conn net.Conn, buf []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// TestNoDirectConnWriteOutsideHelper enforces that every TCP write on a BGP
+// connection in package corebgp goes through (*fsm).writeRawLocked so deadlines,
+// serialization, and write-error teardown apply uniformly.
+func TestNoDirectConnWriteOutsideHelper(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read package dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	var violations []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Clean(name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fn.Name.Name == "writeRawLocked" {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Write" {
+					return true
+				}
+				if isConnExpr(sel.X) {
+					pos := fset.Position(call.Pos())
+					violations = append(violations, pos.String()+" in "+fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("direct conn.Write calls outside writeRawLocked:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
+func isConnExpr(expr ast.Expr) bool {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return strings.Contains(strings.ToLower(x.Name), "conn")
+	case *ast.SelectorExpr:
+		return strings.Contains(strings.ToLower(x.Sel.Name), "conn")
+	default:
+		return false
+	}
+}
+
+func handshakeRawPeer(t *testing.T, conn net.Conn, remoteAS uint32, holdTime uint16) {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	header := make([]byte, headerLength)
+	if _, err := readFull(conn, header); err != nil {
+		t.Fatalf("read active OPEN header: %v", err)
+	}
+	bodyLen := int(header[16])<<8 | int(header[17]) - headerLength
+	body := make([]byte, bodyLen)
+	if _, err := readFull(conn, body); err != nil {
+		t.Fatalf("read active OPEN body: %v", err)
+	}
+	openMsg, err := newOpenMessage(remoteAS, time.Duration(holdTime)*time.Second, 0xc0000202, []Capability{
+		NewMPExtensionsCapability(AFI_IPV4, SAFI_UNICAST),
+	})
+	if err != nil {
+		t.Fatalf("newOpenMessage: %v", err)
+	}
+	rawOpen, err := openMsg.encode()
+	if err != nil {
+		t.Fatalf("encode OPEN: %v", err)
+	}
+	if _, err := conn.Write(rawOpen); err != nil {
+		t.Fatalf("write OPEN: %v", err)
+	}
+	// Read active peer's KEEPALIVE.
+	if _, err := readFull(conn, header); err != nil {
+		t.Fatalf("read active KEEPALIVE: %v", err)
+	}
+	if header[18] != keepAliveMessageType {
+		t.Fatalf("expected KEEPALIVE type %d, got %d", keepAliveMessageType, header[18])
+	}
+	// Reply with KEEPALIVE to reach Established.
+	ka, err := (keepAliveMessage{}).encode()
+	if err != nil {
+		t.Fatalf("encode KEEPALIVE: %v", err)
+	}
+	if _, err := conn.Write(ka); err != nil {
+		t.Fatalf("write KEEPALIVE: %v", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+}
+
+func fillWriteBufferUntilBlocked(writer UpdateMessageWriter) (blockedCh <-chan struct{}, errCh <-chan error) {
+	blocked := make(chan struct{})
+	done := make(chan error, 1)
+	payload := make([]byte, 4000)
+	go func() {
+		var once sync.Once
+		for {
+			timer := time.AfterFunc(100*time.Millisecond, func() {
+				once.Do(func() { close(blocked) })
+			})
+			err := writer.WriteUpdate(payload)
+			timer.Stop()
+			if err != nil {
+				once.Do(func() { close(blocked) })
+				done <- err
+				return
+			}
+		}
+	}()
+	return blocked, done
+}
+
+func TestFSMStalledPeerCloseAndTeardown(t *testing.T) {
+	t.Run("Server.Close completes promptly when stalled peer has holdTime=0", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		var peerConn net.Conn
+		handshook := make(chan struct{})
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			peerConn = conn
+			handshakeRawPeer(t, conn, 65002, 0)
+			close(handshook)
+		}()
+		t.Cleanup(func() {
+			if peerConn != nil {
+				_ = peerConn.Close()
+			}
+		})
+
+		srv, activePlugin, _ := startActiveTestServerWithHoldTime(t, port, 0)
+		writer := waitEstablished(t, activePlugin.establishedCh)
+		<-handshook
+
+		blockedCh, writeErrCh := fillWriteBufferUntilBlocked(writer)
+		select {
+		case <-blockedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WriteUpdate did not block on stalled peer")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			srv.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			if peerConn != nil {
+				_ = peerConn.Close()
+			}
+			<-closeDone
+			t.Fatal("Server.Close() hung >2s on stalled peer with holdTime=0")
+		}
+		waitClosed(t, activePlugin.closedCh)
+		if err := <-writeErrCh; err == nil {
+			t.Fatal("expected WriteUpdate error after Server.Close()")
+		}
+	})
+
+	t.Run("stalled peer with holdTime=3s disconnects on HoldTimer without Close", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		var peerConn net.Conn
+		handshook := make(chan struct{})
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			peerConn = conn
+			handshakeRawPeer(t, conn, 65002, 3)
+			close(handshook)
+		}()
+		t.Cleanup(func() {
+			if peerConn != nil {
+				_ = peerConn.Close()
+			}
+		})
+
+		_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, 3)
+		writer := waitEstablished(t, activePlugin.establishedCh)
+		<-handshook
+
+		blockedCh, _ := fillWriteBufferUntilBlocked(writer)
+		select {
+		case <-blockedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WriteUpdate did not block on stalled peer")
+		}
+
+		select {
+		case <-activePlugin.closedCh:
+		case <-time.After(5 * time.Second):
+			if peerConn != nil {
+				_ = peerConn.Close()
+			}
+			t.Fatal("OnClose did not fire after 3s hold time expired on stalled peer")
+		}
+		stopActive()
+	})
+
+	t.Run("stalled peer sending malformed header tears down promptly", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		peerConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 0)
+			peerConnCh <- conn
+		}()
+
+		_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, 0)
+		writer := waitEstablished(t, activePlugin.establishedCh)
+		peerConn := <-peerConnCh
+		t.Cleanup(func() { _ = peerConn.Close() })
+
+		blockedCh, _ := fillWriteBufferUntilBlocked(writer)
+		select {
+		case <-blockedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WriteUpdate did not block on stalled peer")
+		}
+
+		bad := make([]byte, 19)
+		bad[17] = 19
+		bad[18] = keepAliveMessageType
+		if _, err := peerConn.Write(bad); err != nil {
+			t.Fatalf("write malformed header: %v", err)
+		}
+
+		select {
+		case <-activePlugin.closedCh:
+		case <-time.After(2 * time.Second):
+			_ = peerConn.Close()
+			t.Fatal("OnClose did not fire promptly after malformed header from stalled peer")
+		}
+		stopActive()
+	})
+
+	t.Run("stalled peer sending duplicate OPEN tears down promptly", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		peerConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 0)
+			peerConnCh <- conn
+		}()
+
+		_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, 0)
+		writer := waitEstablished(t, activePlugin.establishedCh)
+		peerConn := <-peerConnCh
+		t.Cleanup(func() { _ = peerConn.Close() })
+
+		blockedCh, _ := fillWriteBufferUntilBlocked(writer)
+		select {
+		case <-blockedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WriteUpdate did not block on stalled peer")
+		}
+
+		dupOpen, err := newOpenMessage(65002, 0, 0xc0000202, nil)
+		if err != nil {
+			t.Fatalf("newOpenMessage: %v", err)
+		}
+		raw, err := dupOpen.encode()
+		if err != nil {
+			t.Fatalf("encode OPEN: %v", err)
+		}
+		if _, err := peerConn.Write(raw); err != nil {
+			t.Fatalf("write duplicate OPEN: %v", err)
+		}
+
+		select {
+		case <-activePlugin.closedCh:
+		case <-time.After(2 * time.Second):
+			_ = peerConn.Close()
+			t.Fatal("OnClose did not fire promptly after duplicate OPEN from stalled peer")
+		}
+		stopActive()
+	})
+}
+
+type failingWriteConn struct {
+	net.Conn
+	failAfter int
+	writes    int
+	mu        sync.Mutex
+	postErr   int
+	failed    bool
+	writeErr  error
+}
+
+func (c *failingWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	if c.failed {
+		c.postErr++
+		err := c.writeErr
+		c.mu.Unlock()
+		return 0, err
+	}
+	if c.writes > c.failAfter {
+		c.failed = true
+		err := c.writeErr
+		c.mu.Unlock()
+		// Simulate partial write before error (Property 4).
+		return 3, err
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func TestFSMWriteUpdateErrorTearsDownAndWritesNothingMore(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	fc := &failingWriteConn{
+		Conn:      c1,
+		failAfter: 0,
+		writeErr:  os.ErrDeadlineExceeded,
+	}
+
+	plugin := newTestSessionPlugin()
+	p := newPeer(PeerConfig{
+		RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+		LocalAS:       65001,
+		RemoteAS:      65002,
+	}, 0xc0000201, plugin, defaultPeerOptions())
+	f := newFSM(p, fc)
+	f.holdTime = 0
+	f.startReading()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = f.established()
+	}()
+
+	writer := waitEstablished(t, plugin.establishedCh)
+	err := writer.WriteUpdate([]byte{0, 0, 0, 0})
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WriteUpdate() = %v, want %v", err, os.ErrDeadlineExceeded)
+	}
+
+	select {
+	case <-plugin.closedCh:
+	case <-time.After(2 * time.Second):
+		f.stop()
+		_ = c2.Close()
+		<-done
+		t.Fatal("OnClose did not fire after WriteUpdate error")
+	}
+
+	<-done
+	fc.mu.Lock()
+	postErr := fc.postErr
+	fc.mu.Unlock()
+	if postErr != 0 {
+		t.Fatalf("wrote %d times after partial write error, want 0", postErr)
+	}
+}
+
+func TestFSMSendHoldTimeAndControls(t *testing.T) {
+	t.Run("negative send hold time is rejected", func(t *testing.T) {
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"))
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		err = srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, newTestSessionPlugin(), WithSendHoldTime(-time.Second))
+		if err == nil {
+			t.Fatal("expected error for negative WithSendHoldTime")
+		}
+	})
+
+	t.Run("default sendWriteTimeout follows RFC 9687 max(8m, 2*holdTime)", func(t *testing.T) {
+		p := newPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, 0xc0000201, newTestSessionPlugin(), defaultPeerOptions())
+		f := newFSM(p, nil)
+		f.holdTime = 0
+		if got := f.sendWriteTimeout(); got != 8*time.Minute {
+			t.Fatalf("sendWriteTimeout(hold=0) = %v, want %v", got, 8*time.Minute)
+		}
+		f.holdTime = 90 * time.Second
+		if got := f.sendWriteTimeout(); got != 8*time.Minute {
+			t.Fatalf("sendWriteTimeout(hold=90s) = %v, want %v", got, 8*time.Minute)
+		}
+		f.holdTime = 5 * time.Minute
+		if got := f.sendWriteTimeout(); got != 10*time.Minute {
+			t.Fatalf("sendWriteTimeout(hold=5m) = %v, want %v", got, 10*time.Minute)
+		}
+	})
+
+	t.Run("stalled peer with holdTime=0 tears down when SendHoldTime expires", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		peerConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 0)
+			peerConnCh <- conn
+		}()
+
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"))
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		plugin := newTestSessionPlugin()
+		err = srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, plugin,
+			WithPort(port),
+			WithHoldTime(0),
+			WithSendHoldTime(200*time.Millisecond),
+			WithConnectRetryTime(100*time.Millisecond),
+			WithIdleHoldTime(500*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("AddPeer: %v", err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(nil) }()
+		t.Cleanup(func() {
+			srv.Close()
+			<-serveDone
+		})
+
+		writer := waitEstablished(t, plugin.establishedCh)
+		peerConn := <-peerConnCh
+		t.Cleanup(func() { _ = peerConn.Close() })
+
+		_, writeErrCh := fillWriteBufferUntilBlocked(writer)
+		select {
+		case err := <-writeErrCh:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("WriteUpdate() = %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WriteUpdate did not time out on SendHoldTime")
+		}
+		waitClosed(t, plugin.closedCh)
+	})
+
+	t.Run("stalled peer with bad length header tears down promptly", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		peerConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 0)
+			peerConnCh <- conn
+		}()
+
+		_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, 0)
+		writer := waitEstablished(t, activePlugin.establishedCh)
+		peerConn := <-peerConnCh
+		t.Cleanup(func() { _ = peerConn.Close() })
+
+		blockedCh, _ := fillWriteBufferUntilBlocked(writer)
+		select {
+		case <-blockedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WriteUpdate did not block on stalled peer")
+		}
+
+		// Valid marker, invalid message length = 10 (< 19).
+		bad := make([]byte, 19)
+		for i := 0; i < 16; i++ {
+			bad[i] = 0xFF
+		}
+		bad[17] = 10
+		bad[18] = keepAliveMessageType
+		if _, err := peerConn.Write(bad); err != nil {
+			t.Fatalf("write bad length header: %v", err)
+		}
+
+		select {
+		case <-activePlugin.closedCh:
+		case <-time.After(2 * time.Second):
+			_ = peerConn.Close()
+			t.Fatal("OnClose did not fire promptly after bad length header from stalled peer")
+		}
+		stopActive()
+	})
+
+	t.Run("handler Notification on stalled pipe tears down promptly", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		plugin := &notifOnUpdatePlugin{
+			establishedCh: make(chan UpdateMessageWriter, 1),
+			closedCh:      make(chan struct{}, 1),
+		}
+		p := newPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, 0xc0000201, plugin, defaultPeerOptions())
+		f := newFSM(p, c1)
+		f.holdTime = 0
+		f.startReading()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = f.established()
+		}()
+
+		<-plugin.establishedCh
+		// Peer sends an UPDATE while never reading from c2, so sending the
+		// handler's NOTIFICATION blocks until shutdownWriteTimeout.
+		pkt := prependHeader([]byte{0, 0, 0, 0}, updateMessageType)
+		if _, err := c2.Write(pkt); err != nil {
+			t.Fatalf("write UPDATE: %v", err)
+		}
+
+		select {
+		case <-plugin.closedCh:
+		case <-time.After(2 * time.Second):
+			f.stop()
+			_ = c2.Close()
+			t.Fatal("OnClose did not fire promptly when handler returned Notification on stalled pipe")
+		}
+		<-done
+	})
+
+	t.Run("slow reading peer within SendHoldTime keeps session established", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		peerConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 3)
+			peerConnCh <- conn
+		}()
+
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"))
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		plugin := newTestSessionPlugin()
+		err = srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, plugin,
+			WithPort(port),
+			WithHoldTime(3),
+			WithSendHoldTime(2*time.Second),
+			WithConnectRetryTime(100*time.Millisecond),
+			WithIdleHoldTime(50*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("AddPeer: %v", err)
+		}
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(nil) }()
+		t.Cleanup(func() {
+			srv.Close()
+			<-serveDone
+		})
+
+		writer := waitEstablished(t, plugin.establishedCh)
+		peerConn := <-peerConnCh
+		t.Cleanup(func() { _ = peerConn.Close() })
+
+		// Block writes temporarily, then pause 250ms before draining so the slow
+		// peer exercises a blocked WriteUpdate that completes well within
+		// SendHoldTime (2s).
+		payload := make([]byte, 4000)
+		writeDone := make(chan error, 1)
+		const totalUpdates = 600
+		go func() {
+			for i := 0; i < totalUpdates; i++ {
+				if err := writer.WriteUpdate(payload); err != nil {
+					writeDone <- err
+					return
+				}
+			}
+			writeDone <- nil
+		}()
+
+		time.Sleep(250 * time.Millisecond)
+
+		ka, _ := (keepAliveMessage{}).encode()
+		_, _ = peerConn.Write(ka)
+		hdr := make([]byte, headerLength)
+		body := make([]byte, maxMessageLength)
+		receivedUpdates := 0
+		_ = peerConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for receivedUpdates < totalUpdates {
+			if _, err := readFull(peerConn, hdr); err != nil {
+				t.Fatalf("slow peer read header after %d updates: %v", receivedUpdates, err)
+			}
+			bodyLen := int(hdr[16])<<8 | int(hdr[17]) - headerLength
+			if bodyLen > 0 {
+				if _, err := readFull(peerConn, body[:bodyLen]); err != nil {
+					t.Fatalf("slow peer read body: %v", err)
+				}
+			}
+			if hdr[18] == updateMessageType {
+				receivedUpdates++
+			}
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("WriteUpdate failed on slow reading peer: %v", err)
+		}
+		select {
+		case <-plugin.closedCh:
+			t.Fatal("slow reading peer unexpectedly closed")
+		default:
+		}
+	})
+
+	t.Run("healthy sibling peer receives Cease promptly alongside stalled peer", func(t *testing.T) {
+		stalledLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen stalled: %v", err)
+		}
+		defer stalledLis.Close()
+		stalledPort := stalledLis.Addr().(*net.TCPAddr).Port
+
+		healthyLis, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("loopback ::1 unavailable: %v", err)
+		}
+		defer healthyLis.Close()
+		healthyPort := healthyLis.Addr().(*net.TCPAddr).Port
+
+		stalledConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := stalledLis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65002, 0)
+			stalledConnCh <- conn
+		}()
+
+		healthyConnCh := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := healthyLis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			handshakeRawPeer(t, conn, 65003, 30)
+			healthyConnCh <- conn
+		}()
+
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"))
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		stalledPlugin := newTestSessionPlugin()
+		healthyPlugin := newTestSessionPlugin()
+		if err := srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, stalledPlugin, WithPort(stalledPort), WithHoldTime(0), WithConnectRetryTime(100*time.Millisecond), WithIdleHoldTime(20*time.Millisecond)); err != nil {
+			t.Fatalf("AddPeer stalled: %v", err)
+		}
+		if err := srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("::1"),
+			LocalAS:       65001,
+			RemoteAS:      65003,
+		}, healthyPlugin, WithPort(healthyPort), WithHoldTime(30), WithConnectRetryTime(100*time.Millisecond), WithIdleHoldTime(20*time.Millisecond)); err != nil {
+			t.Fatalf("AddPeer healthy: %v", err)
+		}
+
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(nil) }()
+
+		stalledWriter := waitEstablished(t, stalledPlugin.establishedCh)
+		waitEstablished(t, healthyPlugin.establishedCh)
+		stalledConn := <-stalledConnCh
+		healthyConn := <-healthyConnCh
+		t.Cleanup(func() {
+			_ = stalledConn.Close()
+			_ = healthyConn.Close()
+		})
+
+		blockedCh, _ := fillWriteBufferUntilBlocked(stalledWriter)
+		<-blockedCh
+
+		closeStart := time.Now()
+		closeDone := make(chan struct{})
+		go func() {
+			srv.Close()
+			<-serveDone
+			close(closeDone)
+		}()
+
+		// Healthy peer must receive NOTIFICATION Cease well before the stalled
+		// peer's shutdownWriteTimeout (500ms) elapses.
+		_ = healthyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		hdr := make([]byte, headerLength)
+		for {
+			if _, err := readFull(healthyConn, hdr); err != nil {
+				t.Fatalf("read from healthy peer: %v", err)
+			}
+			bodyLen := int(hdr[16])<<8 | int(hdr[17]) - headerLength
+			body := make([]byte, bodyLen)
+			if bodyLen > 0 {
+				if _, err := readFull(healthyConn, body); err != nil {
+					t.Fatalf("read body from healthy peer: %v", err)
+				}
+			}
+			if hdr[18] == notificationMessageType {
+				if len(body) < 2 || body[0] != NOTIF_CODE_CEASE {
+					t.Fatalf("healthy peer notification code = %v, want Cease (%d)", body, NOTIF_CODE_CEASE)
+				}
+				break
+			}
+		}
+
+		select {
+		case <-closeDone:
+			if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+				t.Fatalf("Server.Close() took %v, want <= 2s", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Close() hung >2s")
+		}
+	})
+}
+
+type notifOnUpdatePlugin struct {
+	establishedCh chan UpdateMessageWriter
+	closedCh      chan struct{}
+}
+
+func (p *notifOnUpdatePlugin) GetCapabilities(_ PeerConfig) []Capability { return nil }
+func (p *notifOnUpdatePlugin) OnOpenMessage(_ PeerConfig, _ netip.Addr, _ []Capability) *Notification {
+	return nil
+}
+func (p *notifOnUpdatePlugin) OnEstablished(_ PeerConfig, w UpdateMessageWriter) UpdateMessageHandler {
+	p.establishedCh <- w
+	return func(_ PeerConfig, _ []byte) *Notification {
+		return newNotification(NOTIF_CODE_UPDATE_MESSAGE_ERR, NOTIF_SUBCODE_MALFORMED_ATTR_LIST, nil)
+	}
+}
+func (p *notifOnUpdatePlugin) OnClose(_ PeerConfig) {
+	p.closedCh <- struct{}{}
 }

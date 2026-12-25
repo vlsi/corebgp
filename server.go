@@ -92,11 +92,18 @@ func (s *Server) Serve(listeners []net.Listener) error {
 	s.mu.Unlock()
 
 	defer func() {
-		// disable peers and set serving state before returning
+		// disable peers concurrently so a stalled peer does not delay Cease
+		// notifications to healthy siblings, then update serving state.
 		s.mu.Lock()
-		for _, peer := range s.peers {
-			peer.stop()
+		var wg sync.WaitGroup
+		for _, p := range s.peers {
+			wg.Add(1)
+			go func(p *peer) {
+				defer wg.Done()
+				p.stop()
+			}(p)
 		}
+		wg.Wait()
 		s.serving = false
 		close(s.doneServingCh)
 		s.mu.Unlock()
