@@ -14,7 +14,9 @@ import (
 )
 
 type fsm struct {
-	peer *peer
+	peer         *peer
+	transitionCh chan stateTransition
+	errorCh      chan error
 
 	// the bgp ID received in the latest open message
 	remoteID uint32
@@ -56,12 +58,14 @@ type fsm struct {
 	idleHoldTimer     *time.Timer
 }
 
-func newFSM(peer *peer, conn net.Conn) *fsm {
+func newFSM(peer *peer, conn net.Conn, transitionCh chan stateTransition, errorCh chan error) *fsm {
 	f := &fsm{
-		peer:    peer,
-		conn:    conn,
-		closeCh: make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		peer:         peer,
+		conn:         conn,
+		transitionCh: transitionCh,
+		errorCh:      errorCh,
+		closeCh:      make(chan struct{}),
+		doneCh:       make(chan struct{}),
 		// we do not hold down the first time entering idle state
 		idleHoldTimer: time.NewTimer(0),
 	}
@@ -138,11 +142,11 @@ func (f *fsm) run() {
 		// signal state transition to local peer manager for coordination with
 		// the "other" fsm.
 		select {
-		case f.peer.getFSMTransitionCh(f) <- t:
+		case f.transitionCh <- t:
 			select {
 			case <-f.closeCh:
 				t = newStateTransition(t.from, disabledState)
-			case t = <-f.peer.getFSMTransitionCh(f):
+			case t = <-f.transitionCh:
 			}
 		case <-f.closeCh:
 			t = newStateTransition(t.from, disabledState)
@@ -181,7 +185,7 @@ func (f *fsm) run() {
 			select {
 			case <-f.closeCh:
 				t = newStateTransition(t.to, disabledState)
-			case f.peer.getFSMErrorCh(f) <- err:
+			case f.errorCh <- err:
 				t = newStateTransition(t.to, desired)
 			}
 		} else {

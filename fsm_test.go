@@ -808,7 +808,7 @@ func TestFSMWriteUpdateErrorTearsDownAndWritesNothingMore(t *testing.T) {
 		LocalAS:       65001,
 		RemoteAS:      65002,
 	}, 0xc0000201, plugin, defaultPeerOptions())
-	f := newFSM(p, fc)
+	f := newFSM(p, fc, p.transitionCh[out], p.errorCh[out])
 	f.holdTime = 0
 	f.startReading()
 
@@ -864,7 +864,7 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 			LocalAS:       65001,
 			RemoteAS:      65002,
 		}, 0xc0000201, newTestSessionPlugin(), defaultPeerOptions())
-		f := newFSM(p, nil)
+		f := newFSM(p, nil, p.transitionCh[out], p.errorCh[out])
 		f.holdTime = 0
 		if got := f.sendWriteTimeout(); got != 8*time.Minute {
 			t.Fatalf("sendWriteTimeout(hold=0) = %v, want %v", got, 8*time.Minute)
@@ -1003,7 +1003,7 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 			LocalAS:       65001,
 			RemoteAS:      65002,
 		}, 0xc0000201, plugin, defaultPeerOptions())
-		f := newFSM(p, c1)
+		f := newFSM(p, c1, p.transitionCh[out], p.errorCh[out])
 		f.holdTime = 0
 		f.startReading()
 
@@ -1257,4 +1257,83 @@ func (p *notifOnUpdatePlugin) OnEstablished(_ PeerConfig, w UpdateMessageWriter)
 }
 func (p *notifOnUpdatePlugin) OnClose(_ PeerConfig) {
 	p.closedCh <- struct{}{}
+}
+
+func TestFSMSimultaneousOpenCollisionRaceFree(t *testing.T) {
+	cases := []struct {
+		name     string
+		localID  string
+		remoteID string
+	}{
+		{name: "local_dominant", localID: "192.0.2.20", remoteID: "192.0.2.10"},
+		{name: "remote_dominant", localID: "192.0.2.10", remoteID: "192.0.2.20"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for iter := 0; iter < 5; iter++ {
+				lisA, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("listen A: %v", err)
+				}
+				portA := lisA.Addr().(*net.TCPAddr).Port
+
+				lisB, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					lisA.Close()
+					t.Fatalf("listen B: %v", err)
+				}
+				portB := lisB.Addr().(*net.TCPAddr).Port
+
+				srvA, err := NewServer(netip.MustParseAddr(tc.localID))
+				if err != nil {
+					t.Fatalf("NewServer A: %v", err)
+				}
+				srvB, err := NewServer(netip.MustParseAddr(tc.remoteID))
+				if err != nil {
+					t.Fatalf("NewServer B: %v", err)
+				}
+
+				pluginA := newTestSessionPlugin()
+				pluginB := newTestSessionPlugin()
+				if err := srvA.AddPeer(PeerConfig{
+					RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+					LocalAS:       65001,
+					RemoteAS:      65002,
+				}, pluginA,
+					WithPort(portB),
+					WithHoldTime(30),
+					WithConnectRetryTime(100*time.Millisecond),
+					WithIdleHoldTime(20*time.Millisecond),
+				); err != nil {
+					t.Fatalf("AddPeer A: %v", err)
+				}
+				if err := srvB.AddPeer(PeerConfig{
+					RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+					LocalAS:       65002,
+					RemoteAS:      65001,
+				}, pluginB,
+					WithPort(portA),
+					WithHoldTime(30),
+					WithConnectRetryTime(100*time.Millisecond),
+					WithIdleHoldTime(20*time.Millisecond),
+				); err != nil {
+					t.Fatalf("AddPeer B: %v", err)
+				}
+
+				doneA := make(chan error, 1)
+				doneB := make(chan error, 1)
+				go func() { doneA <- srvA.Serve([]net.Listener{lisA}) }()
+				go func() { doneB <- srvB.Serve([]net.Listener{lisB}) }()
+
+				waitEstablished(t, pluginA.establishedCh)
+				waitEstablished(t, pluginB.establishedCh)
+
+				srvA.Close()
+				srvB.Close()
+				<-doneA
+				<-doneB
+			}
+		})
+	}
 }
