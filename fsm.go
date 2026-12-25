@@ -528,10 +528,40 @@ func (f *fsm) sendKeepAlive() error {
 	return err
 }
 
-func (f *fsm) drainAndResetHoldTimer() {
-	if !f.holdTimer.Stop() {
-		<-f.holdTimer.C
+func stopTimer(t *time.Timer) {
+	if t == nil {
+		return
 	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func timerCh(t *time.Timer) <-chan time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.C
+}
+
+func (f *fsm) stopHoldTimer() {
+	stopTimer(f.holdTimer)
+	f.holdTimer = nil
+}
+
+func (f *fsm) stopKeepAliveTimer() {
+	stopTimer(f.keepAliveTimer)
+	f.keepAliveTimer = nil
+}
+
+func (f *fsm) drainAndResetHoldTimer() {
+	if f.holdTimer == nil || f.holdTime == 0 {
+		return
+	}
+	stopTimer(f.holdTimer)
 	f.holdTimer.Reset(f.holdTime)
 }
 
@@ -646,8 +676,16 @@ func (f *fsm) openSent() (fsmState, error) {
 					// A reasonable maximum time between KEEPALIVE messages would be one
 					// third of the Hold Time interval.
 					f.keepAliveInterval = f.holdTime / 3
+					f.stopKeepAliveTimer()
 					f.keepAliveTimer = time.NewTimer(f.keepAliveInterval)
 					f.drainAndResetHoldTimer()
+				} else {
+					// Per RFC 4271 section 8.2.2, if the negotiated HoldTime
+					// value is zero, neither HoldTimer nor KeepaliveTimer is
+					// started.
+					f.stopHoldTimer()
+					f.keepAliveInterval = 0
+					f.stopKeepAliveTimer()
 				}
 
 				return openConfirmState, nil
@@ -687,7 +725,8 @@ func (f *fsm) openSent() (fsmState, error) {
 	to, err := openSent()
 	if to != openConfirmState {
 		f.cleanupConnAndReader()
-		f.holdTimer.Stop()
+		f.stopHoldTimer()
+		f.stopKeepAliveTimer()
 	}
 	return to, err
 }
@@ -695,17 +734,19 @@ func (f *fsm) openSent() (fsmState, error) {
 // https://tools.ietf.org/html/rfc4271#page-67
 func (f *fsm) openConfirm() (fsmState, error) {
 	openConfirm := func() (fsmState, error) {
+		holdTimerC := timerCh(f.holdTimer)
+		keepAliveTimerC := timerCh(f.keepAliveTimer)
 		for {
 			select {
 			case <-f.closeCh:
 				n := newNotification(NOTIF_CODE_CEASE, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return disabledState, newNotificationError(n, true)
-			case <-f.holdTimer.C:
+			case <-holdTimerC:
 				n := newNotification(NOTIF_CODE_HOLD_TIMER_EXPIRED, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return idleState, newNotificationError(n, true)
-			case <-f.keepAliveTimer.C:
+			case <-keepAliveTimerC:
 				err := f.sendKeepAlive()
 				if err != nil {
 					return idleState, fmt.Errorf("error sending keepAlive: %w", err)
@@ -728,7 +769,9 @@ func (f *fsm) openConfirm() (fsmState, error) {
 							- restarts the HoldTimer and
 							- changes its state to Established.
 					*/
-					f.drainAndResetHoldTimer()
+					if f.holdTime != 0 {
+						f.drainAndResetHoldTimer()
+					}
 					return establishedState, nil
 				case *Notification:
 					return idleState, newNotificationError(m, false)
@@ -769,8 +812,8 @@ func (f *fsm) openConfirm() (fsmState, error) {
 	to, err := openConfirm()
 	if to != establishedState {
 		f.cleanupConnAndReader()
-		f.holdTimer.Stop()
-		f.keepAliveTimer.Stop()
+		f.stopHoldTimer()
+		f.stopKeepAliveTimer()
 	}
 	return to, err
 }
@@ -810,6 +853,12 @@ func (f *fsm) established() (fsmState, error) {
 	// updateMessageWriter to reset it without synchronizing all input and
 	// output in the same select{}. Synchronizing all I/O in the same select{}
 	// would have a negative impact on performance.
+	holdTime := f.holdTime
+	keepAliveTimer := f.keepAliveTimer
+	keepAliveInterval := f.keepAliveInterval
+	holdTimerC := timerCh(f.holdTimer)
+	keepAliveTimerC := timerCh(keepAliveTimer)
+
 	kaManagerDoneCh := make(chan struct{})
 	closeKAManagerCh := make(chan struct{})
 	resetKATimerCh := make(chan struct{})
@@ -820,8 +869,8 @@ func (f *fsm) established() (fsmState, error) {
 			case <-closeKAManagerCh:
 				return
 			case <-resetKATimerCh:
-				if f.holdTime != 0 {
-					f.keepAliveTimer.Reset(f.keepAliveInterval)
+				if holdTime != 0 && keepAliveTimer != nil {
+					keepAliveTimer.Reset(keepAliveInterval)
 				}
 			}
 		}
@@ -846,11 +895,11 @@ func (f *fsm) established() (fsmState, error) {
 				n := newNotification(NOTIF_CODE_CEASE, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return disabledState, newNotificationError(n, true)
-			case <-f.holdTimer.C:
+			case <-holdTimerC:
 				n := newNotification(NOTIF_CODE_HOLD_TIMER_EXPIRED, 0, nil)
 				f.sendNotification(n) // nolint: errcheck
 				return idleState, newNotificationError(n, true)
-			case <-f.keepAliveTimer.C:
+			case <-keepAliveTimerC:
 				err := f.sendKeepAlive()
 				if err != nil {
 					return idleState, fmt.Errorf("error sending keepAlive: %w", err)
@@ -948,8 +997,8 @@ func (f *fsm) established() (fsmState, error) {
 
 	to, err := established()
 	f.cleanupConnAndReader()
-	f.holdTimer.Stop()
-	f.keepAliveTimer.Stop()
+	f.stopHoldTimer()
+	f.stopKeepAliveTimer()
 	f.peer.plugin.OnClose(f.peer.config)
 	return to, err
 }

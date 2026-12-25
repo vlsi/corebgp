@@ -13,12 +13,14 @@ import (
 type testSessionPlugin struct {
 	establishedCh chan UpdateMessageWriter
 	closedCh      chan struct{}
+	updatesCh     chan []byte
 }
 
 func newTestSessionPlugin() *testSessionPlugin {
 	return &testSessionPlugin{
-		establishedCh: make(chan UpdateMessageWriter, 4),
-		closedCh:      make(chan struct{}, 4),
+		establishedCh: make(chan UpdateMessageWriter, 8),
+		closedCh:      make(chan struct{}, 8),
+		updatesCh:     make(chan []byte, 16),
 	}
 }
 
@@ -32,7 +34,12 @@ func (p *testSessionPlugin) OnOpenMessage(_ PeerConfig, _ netip.Addr, _ []Capabi
 
 func (p *testSessionPlugin) OnEstablished(_ PeerConfig, writer UpdateMessageWriter) UpdateMessageHandler {
 	p.establishedCh <- writer
-	return func(_ PeerConfig, _ []byte) *Notification {
+	return func(_ PeerConfig, b []byte) *Notification {
+		cp := append([]byte(nil), b...)
+		select {
+		case p.updatesCh <- cp:
+		default:
+		}
 		return nil
 	}
 }
@@ -42,6 +49,11 @@ func (p *testSessionPlugin) OnClose(_ PeerConfig) {
 }
 
 func startPassiveTestServer(t *testing.T, port int) (*Server, int, *testSessionPlugin, func()) {
+	t.Helper()
+	return startPassiveTestServerWithHoldTime(t, port, 30)
+}
+
+func startPassiveTestServerWithHoldTime(t *testing.T, port int, holdTime uint16) (*Server, int, *testSessionPlugin, func()) {
 	t.Helper()
 	lis, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
@@ -59,7 +71,7 @@ func startPassiveTestServer(t *testing.T, port int) (*Server, int, *testSessionP
 		RemoteAddress: netip.MustParseAddr("127.0.0.1"),
 		LocalAS:       65002,
 		RemoteAS:      65001,
-	}, plugin, WithPassive(), WithHoldTime(30))
+	}, plugin, WithPassive(), WithHoldTime(holdTime))
 	if err != nil {
 		lis.Close()
 		t.Fatalf("AddPeer passive: %v", err)
@@ -95,6 +107,11 @@ func startPassiveTestServer(t *testing.T, port int) (*Server, int, *testSessionP
 
 func startActiveTestServer(t *testing.T, remotePort int) (*Server, *testSessionPlugin, func()) {
 	t.Helper()
+	return startActiveTestServerWithHoldTime(t, remotePort, 30)
+}
+
+func startActiveTestServerWithHoldTime(t *testing.T, remotePort int, holdTime uint16) (*Server, *testSessionPlugin, func()) {
+	t.Helper()
 	srv, err := NewServer(netip.MustParseAddr("192.0.2.1"))
 	if err != nil {
 		t.Fatalf("NewServer active: %v", err)
@@ -106,7 +123,7 @@ func startActiveTestServer(t *testing.T, remotePort int) (*Server, *testSessionP
 		RemoteAS:      65002,
 	}, plugin,
 		WithPort(remotePort),
-		WithHoldTime(30),
+		WithHoldTime(holdTime),
 		WithConnectRetryTime(100*time.Millisecond),
 		WithIdleHoldTime(20*time.Millisecond),
 	)
@@ -243,4 +260,170 @@ func TestFSMCloseWithConcurrentWriteUpdate(t *testing.T) {
 	}
 
 	stopPassive()
+}
+
+func waitUpdate(t *testing.T, ch <-chan []byte) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for UPDATE message")
+	}
+}
+
+// Negotiating a zero HoldTime from either side (or both) must not panic in
+// openConfirm, established, WriteUpdate, or session teardown (RFC 4271 8.2.2).
+func TestFSMHoldTimeZero(t *testing.T) {
+	cases := []struct {
+		name            string
+		activeHoldTime  uint16
+		passiveHoldTime uint16
+	}{
+		{name: "active_zero", activeHoldTime: 0, passiveHoldTime: 30},
+		{name: "passive_zero", activeHoldTime: 30, passiveHoldTime: 0},
+		{name: "both_zero", activeHoldTime: 0, passiveHoldTime: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, port, passivePlugin, stopPassive := startPassiveTestServerWithHoldTime(t, 0, tc.passiveHoldTime)
+			_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, tc.activeHoldTime)
+
+			activeWriter := waitEstablished(t, activePlugin.establishedCh)
+			passiveWriter := waitEstablished(t, passivePlugin.establishedCh)
+
+			if err := activeWriter.WriteUpdate([]byte{0, 0, 0, 0}); err != nil {
+				t.Fatalf("active WriteUpdate: %v", err)
+			}
+			waitUpdate(t, passivePlugin.updatesCh)
+
+			if err := passiveWriter.WriteUpdate([]byte{0, 0, 0, 0}); err != nil {
+				t.Fatalf("passive WriteUpdate: %v", err)
+			}
+			waitUpdate(t, activePlugin.updatesCh)
+
+			stopActive()
+			waitClosed(t, activePlugin.closedCh)
+			waitClosed(t, passivePlugin.closedCh)
+			stopPassive()
+		})
+	}
+}
+
+// Repeated reconnects across non-zero and zero negotiated hold times must stop
+// and reinitialize timers cleanly without panics or races.
+func TestFSMRepeatedReconnectAcrossHoldTimes(t *testing.T) {
+	holdTimes := []uint16{30, 0, 30, 0}
+
+	_, port, passivePlugin, stopPassive := startPassiveTestServerWithHoldTime(t, 0, holdTimes[0])
+	_, activePlugin, stopActive := startActiveTestServerWithHoldTime(t, port, 30)
+
+	for i, ht := range holdTimes {
+		if i > 0 {
+			_, _, passivePlugin, stopPassive = startPassiveTestServerWithHoldTime(t, port, ht)
+		}
+		activeWriter := waitEstablished(t, activePlugin.establishedCh)
+		passiveWriter := waitEstablished(t, passivePlugin.establishedCh)
+
+		if err := activeWriter.WriteUpdate([]byte{0, 0, 0, 0}); err != nil {
+			t.Fatalf("cycle %d (holdTime=%d) active WriteUpdate: %v", i, ht, err)
+		}
+		waitUpdate(t, passivePlugin.updatesCh)
+
+		if err := passiveWriter.WriteUpdate([]byte{0, 0, 0, 0}); err != nil {
+			t.Fatalf("cycle %d (holdTime=%d) passive WriteUpdate: %v", i, ht, err)
+		}
+		waitUpdate(t, activePlugin.updatesCh)
+
+		stopPassive()
+		waitClosed(t, activePlugin.closedCh)
+		waitClosed(t, passivePlugin.closedCh)
+	}
+
+	stopActive()
+}
+
+// Leaving openConfirm before reaching Established when negotiated HoldTime is 0
+// must stop nil timers cleanly without panicking.
+func TestFSMOpenConfirmAbortWithHoldTimeZero(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw peer: %v", err)
+	}
+	defer lis.Close()
+	port := lis.Addr().(*net.TCPAddr).Port
+
+	peerDone := make(chan error, 1)
+	go func() {
+		conn, acceptErr := lis.Accept()
+		if acceptErr != nil {
+			peerDone <- acceptErr
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		// Read the active peer's OPEN message.
+		header := make([]byte, headerLength)
+		if _, readErr := readFull(conn, header); readErr != nil {
+			peerDone <- readErr
+			return
+		}
+		bodyLen := int(header[16])<<8 | int(header[17]) - headerLength
+		body := make([]byte, bodyLen)
+		if _, readErr := readFull(conn, body); readErr != nil {
+			peerDone <- readErr
+			return
+		}
+
+		// Reply with a valid OPEN carrying HoldTime=0, then wait for the active
+		// peer's KEEPALIVE (which proves it transitioned to openConfirm) and
+		// close the connection without sending our KEEPALIVE.
+		openMsg, err := newOpenMessage(65002, 0, 0xc0000202, []Capability{
+			NewMPExtensionsCapability(AFI_IPV4, SAFI_UNICAST),
+		})
+		if err != nil {
+			peerDone <- err
+			return
+		}
+		rawOpen, err := openMsg.encode()
+		if err != nil {
+			peerDone <- err
+			return
+		}
+		if _, writeErr := conn.Write(rawOpen); writeErr != nil {
+			peerDone <- writeErr
+			return
+		}
+		if _, readErr := readFull(conn, header); readErr != nil {
+			peerDone <- readErr
+			return
+		}
+		peerDone <- nil
+	}()
+
+	_, _, stopActive := startActiveTestServerWithHoldTime(t, port, 30)
+
+	select {
+	case peerErr := <-peerDone:
+		if peerErr != nil {
+			t.Fatalf("raw peer handshake failed: %v", peerErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for raw peer OPEN/KEEPALIVE exchange")
+	}
+
+	stopActive()
+}
+
+func readFull(conn net.Conn, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := conn.Read(buf[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
