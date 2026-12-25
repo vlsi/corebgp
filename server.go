@@ -77,9 +77,19 @@ func (s *Server) Serve(listeners []net.Listener) error {
 	select {
 	case <-s.doneServingCh:
 		s.mu.Unlock()
+		for _, lis := range listeners {
+			if lis != nil {
+				lis.Close()
+			}
+		}
 		return ErrServerClosed
 	case <-s.closeCh:
 		s.mu.Unlock()
+		for _, lis := range listeners {
+			if lis != nil {
+				lis.Close()
+			}
+		}
 		return ErrServerClosed
 	default:
 	}

@@ -1,11 +1,13 @@
 package corebgp
 
 import (
+	"net"
 	"net/netip"
 	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServer(t *testing.T) {
@@ -67,4 +69,23 @@ func TestServer(t *testing.T) {
 	assert.NoError(t, err)
 	err = s.DeletePeer(pcIPv4.RemoteAddress)
 	assert.ErrorIs(t, err, ErrPeerNotExist)
+}
+
+func TestServerServeClosesListenersWhenAlreadyClosed(t *testing.T) {
+	s, err := NewServer(netip.MustParseAddr("192.0.2.1"))
+	require.NoError(t, err)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	t.Cleanup(func() { _ = lis.Close() })
+
+	s.Close()
+	err = s.Serve([]net.Listener{lis})
+	assert.ErrorIs(t, err, ErrServerClosed)
+
+	// Re-binding the same port succeeds only if Serve closed the listener.
+	rebound, err := net.Listen("tcp", addr)
+	require.NoError(t, err, "Serve must close listeners when called after Close")
+	_ = rebound.Close()
 }
