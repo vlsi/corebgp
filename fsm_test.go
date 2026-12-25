@@ -1337,3 +1337,151 @@ func TestFSMSimultaneousOpenCollisionRaceFree(t *testing.T) {
 		})
 	}
 }
+
+func TestFSMOpenSentAbortPaths(t *testing.T) {
+	cases := []struct {
+		name      string
+		peerReply func(t *testing.T, conn net.Conn)
+	}{
+		{
+			name: "tcp_eof_before_open",
+			peerReply: func(t *testing.T, conn net.Conn) {
+				_ = conn.Close()
+			},
+		},
+		{
+			name: "peer_notification_in_openSent",
+			peerReply: func(t *testing.T, conn net.Conn) {
+				n := newNotification(NOTIF_CODE_CEASE, 0, nil)
+				raw, err := n.encode()
+				if err != nil {
+					t.Errorf("encode NOTIFICATION: %v", err)
+					return
+				}
+				_, _ = conn.Write(raw)
+			},
+		},
+		{
+			name: "unexpected_keepalive_in_openSent",
+			peerReply: func(t *testing.T, conn net.Conn) {
+				ka, err := (keepAliveMessage{}).encode()
+				if err != nil {
+					t.Errorf("encode KEEPALIVE: %v", err)
+					return
+				}
+				_, _ = conn.Write(ka)
+			},
+		},
+		{
+			name: "invalid_asn_open_in_openSent",
+			peerReply: func(t *testing.T, conn net.Conn) {
+				o, err := newOpenMessage(65999, 30*time.Second, 0xc0000202, []Capability{
+					NewMPExtensionsCapability(AFI_IPV4, SAFI_UNICAST),
+				})
+				if err != nil {
+					t.Errorf("newOpenMessage: %v", err)
+					return
+				}
+				raw, err := o.encode()
+				if err != nil {
+					t.Errorf("encode OPEN: %v", err)
+					return
+				}
+				_, _ = conn.Write(raw)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			p := newPeer(PeerConfig{
+				RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+				LocalAS:       65001,
+				RemoteAS:      65002,
+			}, 0xc0000201, newTestSessionPlugin(), defaultPeerOptions())
+			f := newFSM(p, c1, p.transitionCh[out], p.errorCh[out])
+			f.holdTimer = time.NewTimer(longHoldTime)
+			f.startReading()
+
+			go tc.peerReply(t, c2)
+
+			to, err := f.openSent()
+			if err == nil {
+				t.Fatalf("openSent() error = nil, want non-nil for %s", tc.name)
+			}
+			if to == openConfirmState {
+				t.Fatalf("openSent() state = %s, want non-openConfirmState", to)
+			}
+			if f.holdTimer != nil {
+				t.Fatalf("holdTimer not cleared on openSent abort")
+			}
+			if f.keepAliveTimer != nil {
+				t.Fatalf("keepAliveTimer not cleared on openSent abort")
+			}
+			if f.hasConn() {
+				t.Fatalf("conn not cleaned up on openSent abort")
+			}
+		})
+	}
+}
+
+// Verifies that established() waits for the keepalive manager goroutine to exit
+// before stopKeepAliveTimer() runs, so a late reset cannot re-arm a stopped timer.
+func TestFSMEstablishedWaitsForKeepAliveManagerBeforeStoppingTimer(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		c1, c2 := net.Pipe()
+		// Drain peer reads so WriteUpdate completes rapidly.
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, 4096)
+			for {
+				if _, err := c2.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		plugin := newTestSessionPlugin()
+		p := newPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, 0xc0000201, plugin, defaultPeerOptions())
+		f := newFSM(p, c1, p.transitionCh[out], p.errorCh[out])
+		f.holdTime = 30 * time.Millisecond
+		f.keepAliveInterval = 10 * time.Millisecond
+		kaTimer := time.NewTimer(time.Hour)
+		f.keepAliveTimer = kaTimer
+		f.holdTimer = time.NewTimer(time.Hour)
+		f.startReading()
+
+		estDone := make(chan struct{})
+		go func() {
+			defer close(estDone)
+			_, _ = f.established()
+		}()
+
+		writer := waitEstablished(t, plugin.establishedCh)
+		for i := 0; i < 4; i++ {
+			_ = writer.WriteUpdate([]byte{0, 0, 0, 0})
+		}
+
+		// Trigger exit while keepalive manager may still be processing a reset.
+		_ = c2.Close()
+		<-estDone
+		<-readDone
+		_ = c1.Close()
+
+		// After established() returns, kaTimer must remain stopped and never fire.
+		select {
+		case <-kaTimer.C:
+			t.Fatalf("iteration %d: keepAliveTimer fired after established() returned (keepalive manager outlived teardown)", iter)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
