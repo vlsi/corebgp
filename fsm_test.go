@@ -1590,3 +1590,90 @@ func TestFSMStaleUpdateWriterCannotWriteToReconnectedSession(t *testing.T) {
 	_ = c2b.Close()
 	<-est2Done
 }
+
+type blockingPartialErrorConn struct {
+	net.Conn
+	startedCh chan struct{}
+	releaseCh chan struct{}
+	mu        sync.Mutex
+	writes    int
+}
+
+func (c *blockingPartialErrorConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	n := c.writes
+	c.mu.Unlock()
+	if n == 1 {
+		close(c.startedCh)
+		<-c.releaseCh
+		return 3, os.ErrDeadlineExceeded
+	}
+	return len(b), nil
+}
+
+func TestFSMWriteErrorDuringTeardownStillBlocksNotificationWrite(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	bc := &blockingPartialErrorConn{
+		Conn:      c1,
+		startedCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+
+	plugin := newTestSessionPlugin()
+	p := newPeer(PeerConfig{
+		RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+		LocalAS:       65001,
+		RemoteAS:      65002,
+	}, 0xc0000201, plugin, defaultPeerOptions())
+	f := newFSM(p, bc, p.transitionCh[out], p.errorCh[out])
+	f.holdTime = 0
+	f.startReading()
+
+	estDone := make(chan struct{})
+	go func() {
+		defer close(estDone)
+		defer close(f.doneCh)
+		_, _ = f.established()
+	}()
+
+	writer := waitEstablished(t, plugin.establishedCh)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- writer.WriteUpdate([]byte{0, 0, 0, 0})
+	}()
+	<-bc.startedCh
+
+	// Trigger concurrent stop() (clears f.writerCloseCh = nil and sets
+	// teardownDeadline in the future, causing established() to call
+	// sendNotification(Cease) and block on writeMu).
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		f.stop()
+	}()
+	// Give established() a moment to reach sendNotification -> writeMu.Lock().
+	time.Sleep(20 * time.Millisecond)
+
+	// Let the in-flight WriteUpdate return a partial-write error.
+	close(bc.releaseCh)
+
+	if err := <-writeDone; !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WriteUpdate() = %v, want %v", err, os.ErrDeadlineExceeded)
+	}
+
+	<-estDone
+	<-stopDone
+	_ = c2.Close()
+
+	bc.mu.Lock()
+	writes := bc.writes
+	bc.mu.Unlock()
+	if writes != 1 {
+		t.Fatalf("conn.Write called %d times, want 1 (must not write NOTIFICATION onto partial UPDATE frame)", writes)
+	}
+}

@@ -426,7 +426,7 @@ func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool
 	_, err := conn.Write(b)
 	if err != nil {
 		f.connMu.Lock()
-		if f.conn == conn && (expectedWriterCh == nil || f.writerCloseCh == expectedWriterCh) {
+		if f.conn == conn {
 			f.markWriteBrokenLocked(err)
 		}
 		f.connMu.Unlock()
