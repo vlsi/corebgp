@@ -349,8 +349,10 @@ func (f *fsm) shortenWriteDeadlineLocked(deadline time.Time) {
 
 func (f *fsm) closeWriterLocked() {
 	if f.writerCloseCh != nil {
+		ch := f.writerCloseCh
+		f.writerCloseCh = nil
 		f.writerCloseOnce.Do(func() {
-			close(f.writerCloseCh)
+			close(ch)
 		})
 	}
 }
@@ -392,9 +394,15 @@ func (f *fsm) getWriteErr() error {
 }
 
 // writeRawLocked is the single place that writes BGP wire bytes to f.conn.
-// Callers must hold f.writeMu.
-func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool) error {
+// Callers must hold f.writeMu. When expectedWriterCh is non-nil, the write is
+// bound to that established session's writer token and is rejected if the
+// session has closed or reconnected.
+func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool, expectedWriterCh chan struct{}) error {
 	f.connMu.Lock()
+	if expectedWriterCh != nil && f.writerCloseCh != expectedWriterCh {
+		f.connMu.Unlock()
+		return io.ErrClosedPipe
+	}
 	conn := f.conn
 	if conn == nil || f.writeBroken || (!allowTeardown && (f.stopped || f.writeTeardown)) {
 		err := f.writeErr
@@ -418,7 +426,9 @@ func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool
 	_, err := conn.Write(b)
 	if err != nil {
 		f.connMu.Lock()
-		f.markWriteBrokenLocked(err)
+		if f.conn == conn && (expectedWriterCh == nil || f.writerCloseCh == expectedWriterCh) {
+			f.markWriteBrokenLocked(err)
+		}
 		f.connMu.Unlock()
 		return err
 	}
@@ -428,7 +438,7 @@ func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool
 func (f *fsm) writeMessage(b []byte) error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
-	return f.writeRawLocked(b, f.sendWriteTimeout(), false)
+	return f.writeRawLocked(b, f.sendWriteTimeout(), false, nil)
 }
 
 func (f *fsm) sendOpenAndSetHoldTimer() fsmState {
@@ -698,7 +708,7 @@ func (f *fsm) sendNotification(n *Notification) error {
 	f.beginWriteTeardown(shutdownWriteTimeout)
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
-	return f.writeRawLocked(b, shutdownWriteTimeout, true)
+	return f.writeRawLocked(b, shutdownWriteTimeout, true, nil)
 }
 
 func (f *fsm) sendKeepAlive() error {
@@ -710,7 +720,7 @@ func (f *fsm) sendKeepAlive() error {
 	return f.writeMessage(b)
 }
 
-func (f *fsm) trySendKeepAliveAsync(resetKATimerCh chan<- struct{}, closeCh <-chan struct{}) {
+func (f *fsm) trySendKeepAliveAsync(resetKATimerCh chan<- struct{}, closeCh chan struct{}) {
 	if !f.writeMu.TryLock() {
 		// Another write (such as WriteUpdate) already owns the TCP stream, so
 		// skip a redundant KEEPALIVE and keep established() responsive.
@@ -724,7 +734,9 @@ func (f *fsm) trySendKeepAliveAsync(resetKATimerCh chan<- struct{}, closeCh <-ch
 	b, err := k.encode()
 	if err != nil {
 		f.connMu.Lock()
-		f.markWriteBrokenLocked(err)
+		if f.writerCloseCh == closeCh {
+			f.markWriteBrokenLocked(err)
+		}
 		f.connMu.Unlock()
 		f.writeMu.Unlock()
 		return
@@ -732,7 +744,7 @@ func (f *fsm) trySendKeepAliveAsync(resetKATimerCh chan<- struct{}, closeCh <-ch
 	timeout := f.sendWriteTimeout()
 	go func() {
 		defer f.writeMu.Unlock()
-		if err := f.writeRawLocked(b, timeout, false); err != nil {
+		if err := f.writeRawLocked(b, timeout, false, closeCh); err != nil {
 			return
 		}
 		select {
@@ -1056,7 +1068,7 @@ func (u *updateMessageWriter) WriteUpdate(b []byte) error {
 	u.f.writeMu.Lock()
 	defer u.f.writeMu.Unlock()
 
-	err := u.f.writeRawLocked(pkt, u.timeout, false)
+	err := u.f.writeRawLocked(pkt, u.timeout, false, u.closeCh)
 	if err == nil {
 		select {
 		case <-u.closeCh:

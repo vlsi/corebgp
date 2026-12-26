@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -1206,13 +1207,14 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 			close(closeDone)
 		}()
 
-		// Healthy peer must receive NOTIFICATION Cease well before the stalled
-		// peer's shutdownWriteTimeout (500ms) elapses.
-		_ = healthyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// Healthy peer must receive NOTIFICATION Cease before the stalled
+		// peer's shutdownWriteTimeout (500ms) elapses, proving Server.Serve
+		// stops peers concurrently rather than sequentially.
+		_ = healthyConn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 		hdr := make([]byte, headerLength)
 		for {
 			if _, err := readFull(healthyConn, hdr); err != nil {
-				t.Fatalf("read from healthy peer: %v", err)
+				t.Fatalf("read from healthy peer (want Cease in <400ms): %v", err)
 			}
 			bodyLen := int(hdr[16])<<8 | int(hdr[17]) - headerLength
 			body := make([]byte, bodyLen)
@@ -1224,6 +1226,9 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 			if hdr[18] == notificationMessageType {
 				if len(body) < 2 || body[0] != NOTIF_CODE_CEASE {
 					t.Fatalf("healthy peer notification code = %v, want Cease (%d)", body, NOTIF_CODE_CEASE)
+				}
+				if elapsed := time.Since(closeStart); elapsed >= 400*time.Millisecond {
+					t.Fatalf("healthy peer received Cease in %v, want < 400ms (shutdownWriteTimeout is %v)", elapsed, shutdownWriteTimeout)
 				}
 				break
 			}
@@ -1484,4 +1489,104 @@ func TestFSMEstablishedWaitsForKeepAliveManagerBeforeStoppingTimer(t *testing.T)
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+func TestFSMStaleUpdateWriterCannotWriteToReconnectedSession(t *testing.T) {
+	c1a, c1b := net.Pipe()
+	defer c1a.Close()
+	defer c1b.Close()
+
+	plugin := newTestSessionPlugin()
+	p := newPeer(PeerConfig{
+		RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+		LocalAS:       65001,
+		RemoteAS:      65002,
+	}, 0xc0000201, plugin, defaultPeerOptions())
+	f := newFSM(p, c1a, p.transitionCh[out], p.errorCh[out])
+	f.holdTime = 0
+	f.startReading()
+
+	est1Done := make(chan struct{})
+	go func() {
+		defer close(est1Done)
+		_, _ = f.established()
+	}()
+
+	writer1 := waitEstablished(t, plugin.establishedCh)
+
+	// Tear down session 1 cleanly.
+	_ = c1b.Close()
+	<-est1Done
+
+	// Reconnect the reused *fsm onto a brand-new session 2 connection.
+	c2a, c2b := net.Pipe()
+	defer c2a.Close()
+	defer c2b.Close()
+	f.setConn(c2a)
+
+	// Model a goroutine that already passed the unlocked `<-u.closeCh` check
+	// during session 1 and was preempted before acquiring f.writeMu: its
+	// closeCh check did not fire, yet it still holds session 1's writer token.
+	w1 := writer1.(*updateMessageWriter)
+	preemptedWriter1 := &updateMessageWriter{
+		f:              w1.f,
+		resetKATimerCh: make(chan struct{}, 1),
+		closeCh:        make(chan struct{}),
+		timeout:        w1.timeout,
+	}
+
+	assertNoBytesOnConn2 := func(label string, fn func() error) {
+		t.Helper()
+		readDone := make(chan int, 1)
+		go func() {
+			_ = c2b.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+			buf := make([]byte, 64)
+			n, _ := c2b.Read(buf)
+			readDone <- n
+		}()
+
+		err := fn()
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("%s: WriteUpdate() = %v, want %v", label, err, io.ErrClosedPipe)
+		}
+		if n := <-readDone; n != 0 {
+			t.Fatalf("%s: wrote %d bytes onto session 2 conn, want 0", label, n)
+		}
+	}
+
+	// Case A: session 2 has a live conn (e.g. openSent/openConfirm) with no active writer yet.
+	assertNoBytesOnConn2("session 2 pre-established", func() error {
+		return preemptedWriter1.WriteUpdate([]byte{0, 0, 0, 0})
+	})
+
+	// Case B: session 2 reaches established() with its own writer2.
+	f.startReading()
+	est2Done := make(chan struct{})
+	go func() {
+		defer close(est2Done)
+		_, _ = f.established()
+	}()
+	writer2 := waitEstablished(t, plugin.establishedCh)
+
+	assertNoBytesOnConn2("session 2 established", func() error {
+		return preemptedWriter1.WriteUpdate([]byte{0, 0, 0, 0})
+	})
+
+	// Positive control: session 2's own writer2 still writes normally.
+	s2ReadDone := make(chan int, 1)
+	go func() {
+		_ = c2b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 64)
+		n, _ := c2b.Read(buf)
+		s2ReadDone <- n
+	}()
+	if err := writer2.WriteUpdate([]byte{0, 0, 0, 0}); err != nil {
+		t.Fatalf("session 2 writer2.WriteUpdate() = %v, want nil", err)
+	}
+	if n := <-s2ReadDone; n == 0 {
+		t.Fatal("session 2 writer2 wrote 0 bytes, want UPDATE packet")
+	}
+
+	_ = c2b.Close()
+	<-est2Done
 }
