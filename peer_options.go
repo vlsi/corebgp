@@ -143,7 +143,8 @@ func WithHoldTime(seconds uint16) PeerOption {
 
 // WithSendHoldTime returns a PeerOption that sets the maximum time a single
 // outbound BGP message write may block before tearing down the session
-// (RFC 9687). A zero duration uses max(DefaultSendHoldTime, 2*holdTime).
+// (RFC 9687). t must be >= 0 (negative durations are rejected by AddPeer); a
+// zero duration uses max(DefaultSendHoldTime, 2*negotiatedHoldTime).
 func WithSendHoldTime(t time.Duration) PeerOption {
 	return newFuncPeerOption(func(o *peerOptions) {
 		o.sendHoldTime = t

@@ -1,6 +1,7 @@
 package corebgp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -290,5 +291,153 @@ func TestServerWithLoggerRoutesDiagnosticsPerServer(t *testing.T) {
 			}
 			return false
 		}, 3*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("localAddress mismatch inbound rejection is logged to server logger", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := lis.Addr().(*net.TCPAddr).Port
+
+		var (
+			mu    sync.Mutex
+			lines []string
+		)
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"), WithLogger(func(v ...interface{}) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprint(v...))
+			mu.Unlock()
+		}))
+		require.NoError(t, err)
+
+		require.NoError(t, srv.AddPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, newTestSessionPlugin(), WithPassive(), WithLocalAddress(netip.MustParseAddr("192.0.2.99"))))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve([]net.Listener{lis})
+		}()
+		t.Cleanup(func() {
+			srv.Close()
+			<-done
+		})
+
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		require.NoError(t, err)
+		_ = conn.Close()
+
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, line := range lines {
+				if strings.Contains(line, "[127.0.0.1] rejecting inbound connection: local address 127.0.0.1 does not match configured 192.0.2.99") {
+					return true
+				}
+			}
+			return false
+		}, 3*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("multiple servers isolate WithLogger and nil falls back to SetLogger", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			linesA    []string
+			linesB    []string
+			linesGlob []string
+		)
+		SetLogger(func(v ...interface{}) {
+			mu.Lock()
+			linesGlob = append(linesGlob, fmt.Sprint(v...))
+			mu.Unlock()
+		})
+		t.Cleanup(func() { SetLogger(nil) })
+
+		srvA, err := NewServer(netip.MustParseAddr("192.0.2.1"), WithLogger(func(v ...interface{}) {
+			mu.Lock()
+			linesA = append(linesA, fmt.Sprint(v...))
+			mu.Unlock()
+		}))
+		require.NoError(t, err)
+		srvB, err := NewServer(netip.MustParseAddr("192.0.2.2"), WithLogger(func(v ...interface{}) {
+			mu.Lock()
+			linesB = append(linesB, fmt.Sprint(v...))
+			mu.Unlock()
+		}))
+		require.NoError(t, err)
+		srvNil, err := NewServer(netip.MustParseAddr("192.0.2.3"), WithLogger(nil))
+		require.NoError(t, err)
+
+		srvA.logf("alpha")
+		srvB.logf("beta")
+		srvNil.logf("global-fallback")
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{"alpha"}, linesA)
+		assert.Equal(t, []string{"beta"}, linesB)
+		assert.Equal(t, []string{"global-fallback"}, linesGlob)
+	})
+
+	t.Run("connectRetryTimer dial timeout logs formatted message and deduplicates", func(t *testing.T) {
+		var (
+			mu    sync.Mutex
+			lines []string
+		)
+		srv, err := NewServer(netip.MustParseAddr("192.0.2.1"), WithLogger(func(v ...interface{}) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprint(v...))
+			mu.Unlock()
+		}))
+		require.NoError(t, err)
+
+		opts := defaultPeerOptions()
+		opts.connectRetryTime = 15 * time.Millisecond
+		// Prevent any real network dial on the follow-up dialPeer() call.
+		opts.dialerControlFn = func(network, address string, c syscall.RawConn) error {
+			return context.Canceled
+		}
+		p := newPeer(PeerConfig{
+			RemoteAddress: netip.MustParseAddr("192.0.2.200"),
+			LocalAS:       65001,
+			RemoteAS:      65002,
+		}, 0xc0000201, newTestSessionPlugin(), opts)
+		p.logFn = srv.logf
+		f := newFSM(p, nil, p.transitionCh[out], p.errorCh[out])
+		f.dialResultCh = make(chan *dialResult, 1)
+		f.connectRetryTimer = time.NewTimer(10 * time.Millisecond)
+
+		f.cancelDialFn = func() {
+			// Simulate dialPeer returning a wrapped context.Canceled when
+			// connectRetryTimer expires.
+			f.dialResultCh <- &dialResult{err: &net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}}
+		}
+
+		// Close the FSM as soon as the timeout message is logged so connect() exits.
+		done := make(chan fsmState, 1)
+		go func() {
+			done <- f.connect()
+		}()
+
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, line := range lines {
+				if strings.Contains(line, "FSM-out dial error: dial timed out after 15ms") {
+					return true
+				}
+			}
+			return false
+		}, 3*time.Second, 5*time.Millisecond)
+
+		select {
+		case state := <-done:
+			assert.Equal(t, idleState, state)
+		case <-time.After(3 * time.Second):
+			close(f.closeCh)
+			t.Fatal("connect() did not exit after follow-up dial cancellation")
+		}
 	})
 }

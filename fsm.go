@@ -395,8 +395,8 @@ func (f *fsm) getWriteErr() error {
 
 // writeRawLocked is the single place that writes BGP wire bytes to f.conn.
 // Callers must hold f.writeMu. When expectedWriterCh is non-nil, the write is
-// bound to that established session's writer token and is rejected if the
-// session has closed or reconnected.
+// bound to that established session's writerCloseCh channel and is rejected if
+// the session has closed or reconnected.
 func (f *fsm) writeRawLocked(b []byte, timeout time.Duration, allowTeardown bool, expectedWriterCh chan struct{}) error {
 	f.connMu.Lock()
 	if expectedWriterCh != nil && f.writerCloseCh != expectedWriterCh {
@@ -1130,6 +1130,8 @@ func (f *fsm) established() (fsmState, error) {
 		}
 		defer func() {
 			f.abortWritesImmediate()
+			// Wait for any in-flight WriteUpdate or async keepalive goroutine to
+			// release writeMu before stopping the keepalive manager and closing conn.
 			f.writeMu.Lock()
 			f.writeMu.Unlock()
 			close(closeKAManagerCh)

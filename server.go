@@ -37,7 +37,8 @@ func (f *funcServerOption) apply(s *Server) {
 }
 
 // WithLogger configures a per-server Logger so Server, peer, and FSM
-// diagnostics do not rely on the package-global SetLogger.
+// diagnostics do not rely on the package-global SetLogger. Passing nil falls
+// back to the package-global logger set by SetLogger.
 func WithLogger(l Logger) ServerOption {
 	return &funcServerOption{
 		fn: func(s *Server) {

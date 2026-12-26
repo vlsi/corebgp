@@ -1526,7 +1526,7 @@ func TestFSMStaleUpdateWriterCannotWriteToReconnectedSession(t *testing.T) {
 
 	// Model a goroutine that already passed the unlocked `<-u.closeCh` check
 	// during session 1 and was preempted before acquiring f.writeMu: its
-	// closeCh check did not fire, yet it still holds session 1's writer token.
+	// closeCh check did not fire, yet it still holds session 1's writerCloseCh.
 	w1 := writer1.(*updateMessageWriter)
 	preemptedWriter1 := &updateMessageWriter{
 		f:              w1.f,
@@ -1554,12 +1554,12 @@ func TestFSMStaleUpdateWriterCannotWriteToReconnectedSession(t *testing.T) {
 		}
 	}
 
-	// Case A: session 2 has a live conn (e.g. openSent/openConfirm) with no active writer yet.
+	// Session 2 has a live conn (e.g. openSent/openConfirm) with no active writer yet.
 	assertNoBytesOnConn2("session 2 pre-established", func() error {
 		return preemptedWriter1.WriteUpdate([]byte{0, 0, 0, 0})
 	})
 
-	// Case B: session 2 reaches established() with its own writer2.
+	// Session 2 reaches established() with its own writer2.
 	f.startReading()
 	est2Done := make(chan struct{})
 	go func() {
@@ -1675,5 +1675,37 @@ func TestFSMWriteErrorDuringTeardownStillBlocksNotificationWrite(t *testing.T) {
 	bc.mu.Unlock()
 	if writes != 1 {
 		t.Fatalf("conn.Write called %d times, want 1 (must not write NOTIFICATION onto partial UPDATE frame)", writes)
+	}
+}
+
+func TestFSMConnectClosesLateDialConnOnStop(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	plugin := newTestSessionPlugin()
+	p := newPeer(PeerConfig{
+		RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+		LocalAS:       65001,
+		RemoteAS:      65002,
+	}, 0xc0000201, plugin, defaultPeerOptions())
+	f := newFSM(p, nil, p.transitionCh[out], p.errorCh[out])
+	f.dialResultCh = make(chan *dialResult, 1)
+	f.connectRetryTimer = time.NewTimer(time.Hour)
+	defer f.connectRetryTimer.Stop()
+	f.cancelDialFn = func() {
+		// Simulate dialPeer succeeding right as stop() cancels the dial context.
+		f.dialResultCh <- &dialResult{conn: c1}
+	}
+	close(f.closeCh)
+
+	if state := f.connect(); state != disabledState {
+		t.Fatalf("connect() = %v, want %v", state, disabledState)
+	}
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1)
+	if _, err := c2.Read(buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer end read = %v, want %v (late dial conn must be closed)", err, io.EOF)
 	}
 }
