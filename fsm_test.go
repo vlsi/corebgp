@@ -1129,29 +1129,12 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 	})
 
 	t.Run("healthy sibling peer receives Cease promptly alongside stalled peer", func(t *testing.T) {
-		stalledLis, err := net.Listen("tcp", "127.0.0.1:0")
+		healthyLis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("listen stalled: %v", err)
-		}
-		defer stalledLis.Close()
-		stalledPort := stalledLis.Addr().(*net.TCPAddr).Port
-
-		healthyLis, err := net.Listen("tcp6", "[::1]:0")
-		if err != nil {
-			t.Skipf("loopback ::1 unavailable: %v", err)
+			t.Fatalf("listen healthy: %v", err)
 		}
 		defer healthyLis.Close()
 		healthyPort := healthyLis.Addr().(*net.TCPAddr).Port
-
-		stalledConnCh := make(chan net.Conn, 1)
-		go func() {
-			conn, acceptErr := stalledLis.Accept()
-			if acceptErr != nil {
-				return
-			}
-			handshakeRawPeer(t, conn, 65002, 0)
-			stalledConnCh <- conn
-		}()
 
 		healthyConnCh := make(chan net.Conn, 1)
 		go func() {
@@ -1167,17 +1150,29 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewServer: %v", err)
 		}
-		stalledPlugin := newTestSessionPlugin()
+
+		// Register 8 passive stalled peers (net.Pipe) alongside 1 healthy TCP
+		// peer so sequential peer stop would exceed the 2s Server.Close()
+		// budget 100% of the time (8 * 500ms = 4s) regardless of map order,
+		// while concurrent stop finishes in ~500ms and sends Cease promptly.
+		const numStalled = 8
+		stalledPlugins := make([]*testSessionPlugin, numStalled)
+		stalledAddrs := make([]netip.Addr, numStalled)
+		for i := 0; i < numStalled; i++ {
+			stalledPlugins[i] = newTestSessionPlugin()
+			stalledAddrs[i] = netip.AddrFrom4([4]byte{192, 0, 2, byte(10 + i)})
+			if err := srv.AddPeer(PeerConfig{
+				RemoteAddress: stalledAddrs[i],
+				LocalAS:       65001,
+				RemoteAS:      uint32(65100 + i),
+			}, stalledPlugins[i], WithPassive(), WithHoldTime(0), WithIdleHoldTime(20*time.Millisecond)); err != nil {
+				t.Fatalf("AddPeer stalled[%d]: %v", i, err)
+			}
+		}
+
 		healthyPlugin := newTestSessionPlugin()
 		if err := srv.AddPeer(PeerConfig{
 			RemoteAddress: netip.MustParseAddr("127.0.0.1"),
-			LocalAS:       65001,
-			RemoteAS:      65002,
-		}, stalledPlugin, WithPort(stalledPort), WithHoldTime(0), WithConnectRetryTime(100*time.Millisecond), WithIdleHoldTime(20*time.Millisecond)); err != nil {
-			t.Fatalf("AddPeer stalled: %v", err)
-		}
-		if err := srv.AddPeer(PeerConfig{
-			RemoteAddress: netip.MustParseAddr("::1"),
 			LocalAS:       65001,
 			RemoteAS:      65003,
 		}, healthyPlugin, WithPort(healthyPort), WithHoldTime(30), WithConnectRetryTime(100*time.Millisecond), WithIdleHoldTime(20*time.Millisecond)); err != nil {
@@ -1187,17 +1182,27 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 		serveDone := make(chan error, 1)
 		go func() { serveDone <- srv.Serve(nil) }()
 
-		stalledWriter := waitEstablished(t, stalledPlugin.establishedCh)
 		waitEstablished(t, healthyPlugin.establishedCh)
-		stalledConn := <-stalledConnCh
 		healthyConn := <-healthyConnCh
-		t.Cleanup(func() {
-			_ = stalledConn.Close()
-			_ = healthyConn.Close()
-		})
+		t.Cleanup(func() { _ = healthyConn.Close() })
 
-		blockedCh, _ := fillWriteBufferUntilBlocked(stalledWriter)
-		<-blockedCh
+		// Establish and stall all 8 passive peers on unbuffered net.Pipe().
+		for i := 0; i < numStalled; i++ {
+			c1, c2 := net.Pipe()
+			t.Cleanup(func() {
+				_ = c1.Close()
+				_ = c2.Close()
+			})
+			srv.mu.Lock()
+			p := srv.peers[stalledAddrs[i].String()]
+			srv.mu.Unlock()
+			p.incomingConnection(c1)
+			handshakeRawPeer(t, c2, uint32(65100+i), 0)
+
+			w := waitEstablished(t, stalledPlugins[i].establishedCh)
+			blockedCh, _ := fillWriteBufferUntilBlocked(w)
+			<-blockedCh
+		}
 
 		closeStart := time.Now()
 		closeDone := make(chan struct{})
@@ -1208,8 +1213,7 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 		}()
 
 		// Healthy peer must receive NOTIFICATION Cease before the stalled
-		// peer's shutdownWriteTimeout (500ms) elapses, proving Server.Serve
-		// stops peers concurrently rather than sequentially.
+		// peers' shutdownWriteTimeout (500ms) elapses.
 		_ = healthyConn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 		hdr := make([]byte, headerLength)
 		for {
@@ -1237,10 +1241,10 @@ func TestFSMSendHoldTimeAndControls(t *testing.T) {
 		select {
 		case <-closeDone:
 			if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
-				t.Fatalf("Server.Close() took %v, want <= 2s", elapsed)
+				t.Fatalf("Server.Close() took %v, want <= 2s (concurrent stop of %d stalled peers)", elapsed, numStalled)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("Server.Close() hung >2s")
+			t.Fatalf("Server.Close() hung >2s across %d stalled peers", numStalled)
 		}
 	})
 }
@@ -1656,8 +1660,23 @@ func TestFSMWriteErrorDuringTeardownStillBlocksNotificationWrite(t *testing.T) {
 		defer close(stopDone)
 		f.stop()
 	}()
-	// Give established() a moment to reach sendNotification -> writeMu.Lock().
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically until stop() has closed f.closeCh (strictly after
+	// closeWriterLocked) and established() has entered sendNotification ->
+	// beginWriteTeardown before releasing the in-flight WriteUpdate.
+	<-f.closeCh
+	teardownDeadline := time.Now().Add(2 * time.Second)
+	for {
+		f.connMu.Lock()
+		teardown := f.writeTeardown
+		f.connMu.Unlock()
+		if teardown {
+			break
+		}
+		if time.Now().After(teardownDeadline) {
+			t.Fatal("timed out waiting for established() to enter beginWriteTeardown")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Let the in-flight WriteUpdate return a partial-write error.
 	close(bc.releaseCh)
